@@ -1,0 +1,2166 @@
+#include <SPI.h>
+#include <LoRa.h>
+#include <WiFi.h>
+#include <WebServer.h>
+#include <ESP32Servo.h>
+#include <TinyGPS++.h>
+#include <Wire.h>
+#include <Adafruit_Sensor.h>
+#include <Adafruit_HMC5883_U.h>
+#include <OneWire.h>
+#include <DallasTemperature.h>
+
+#define NODE_ROLE_DASHBOARD 1
+#define NODE_ROLE_VEHICLE 2
+
+#ifndef NODE_ROLE
+#define NODE_ROLE NODE_ROLE_VEHICLE
+#endif
+
+const char* ssid = "HUAWEI-2.4G-j67T";
+const char* password = "4jg9QM5S";
+
+// CALIBRATION - Update these after running calibration
+float magOffsetX = -12.45; 
+float magOffsetY = 33.10;
+float magOffsetZ = 0.0;
+float scaleX = 1.0;  // Update from calibration
+float scaleY = 1.0;  // Update from calibration
+float scaleZ = 1.0;  // Update from calibration
+float declinationAngle = 0.04; 
+
+Servo escLeft;
+Servo escRight;
+
+const int escLeftPin = 13;
+const int escRightPin = 14;
+
+const int minThrottleUs = 1000;
+const int maxThrottleUs = 2000;
+#ifndef ESC_STOP_US
+#define ESC_STOP_US 1000
+#endif
+const int stopThrottleUs = ESC_STOP_US;
+
+int throttleLeftUs = stopThrottleUs;
+int throttleRightUs = stopThrottleUs;
+unsigned long manualOverrideUntilMs = 0;
+unsigned long lastGpsByteMs = 0;
+unsigned long lastGpsFixMs = 0;
+unsigned long lastTelemTxMs = 0;
+
+TinyGPSPlus gps;
+WebServer server(80);
+Adafruit_HMC5883_Unified mag = Adafruit_HMC5883_Unified(12345);
+
+double curLat = 0, curLon = 0;
+float curHead = 0, distToWP = 0, targetBrng = 0;
+bool motorsEnabled = false;
+
+bool magPresent = false;
+bool gyroPresent = false;
+uint8_t gyroAddr = 0x68;
+float gyroYawRateZDegS = 0.0f;
+float gyroYawBiasZDegS = 0.0f;
+
+static const int ONE_WIRE_BUS = 4;
+OneWire oneWire(ONE_WIRE_BUS);
+DallasTemperature waterTempSensors(&oneWire);
+
+static const int PH_PIN = 34;
+static const float PH_OFFSET = 0.00f;
+static const int PH_ARRAY_LEN = 40;
+int phArray[PH_ARRAY_LEN];
+int phArrayIndex = 0;
+float phValue = 0.0f;
+float phVoltage = 0.0f;
+unsigned long lastPhSampleMs = 0;
+
+static const int TDS_PIN = 35;
+static const float TDS_CALIBRATION_FACTOR = 53.27f;
+static const float ADC_REF_VOLTAGE = 3.3f;
+float waterTempC = 25.0f;
+float tdsValue = 0.0f;
+unsigned long tempRequestMs = 0;
+bool tempRequested = false;
+
+double avergearray(int* arr, int number) {
+  long amount = 0;
+  if (number <= 0) return 0;
+  if (number < 5) {
+    for (int i = 0; i < number; i++) amount += arr[i];
+    return (double)amount / number;
+  }
+
+  int minV, maxV;
+  if (arr[0] < arr[1]) { minV = arr[0]; maxV = arr[1]; }
+  else { minV = arr[1]; maxV = arr[0]; }
+
+  for (int i = 2; i < number; i++) {
+    if (arr[i] < minV) {
+      amount += minV;
+      minV = arr[i];
+    } else if (arr[i] > maxV) {
+      amount += maxV;
+      maxV = arr[i];
+    } else {
+      amount += arr[i];
+    }
+  }
+  return (double)amount / (number - 2);
+}
+
+float readTds(float tempC) {
+  long sum = 0;
+  for (int i = 0; i < 10; i++) {
+    sum += analogRead(TDS_PIN);
+  }
+  float avgRaw = sum / 10.0f;
+  float v = avgRaw * (ADC_REF_VOLTAGE / 4095.0f);
+  float compensationCoefficient = 1.0f + 0.02f * (tempC - 25.0f);
+  float compensatedVoltage = v / compensationCoefficient;
+  float tds = compensatedVoltage * 5.0f * TDS_CALIBRATION_FACTOR;
+  return tds;
+}
+
+static const long LORA_FREQUENCY_HZ = 433E6;
+static const int LORA_SCK = 18;
+static const int LORA_MISO = 19;
+static const int LORA_MOSI = 23;
+static const int LORA_CS = 5;
+static const int LORA_RST = 27;
+static const int LORA_DIO0 = 33;
+
+bool loraOk = false;
+unsigned long lastLoraRxMs = 0;
+unsigned long loraTxCount = 0;
+unsigned long lastLoraTxLogMs = 0;
+unsigned long loraCmdRxCount = 0;
+uint8_t lastCmdRx = 0;
+
+#pragma pack(push, 1)
+struct TelemetryPacket {
+  uint8_t type;
+  int32_t latE7;
+  int32_t lonE7;
+  int16_t headDeciDeg;
+  int16_t tbrngDeciDeg;
+  int16_t relBearingDeciDeg;
+  uint16_t distDeciM;
+  int16_t xteDeciM;
+  uint8_t wp;
+  uint16_t thrL;
+  uint16_t thrR;
+  uint8_t manual;
+  uint8_t gpsValid;
+  uint8_t gpsSats;
+  uint8_t intensity;
+  uint8_t direction;
+  int16_t tempCentiC;
+  uint16_t tdsPpm;
+  uint16_t phCenti;
+};
+
+struct CommandPacket {
+  uint8_t type;
+  uint8_t cmd;
+  uint16_t seq;
+  int32_t latE7;
+  int32_t lonE7;
+  uint16_t thrL;
+  uint16_t thrR;
+};
+
+struct AckPacket {
+  uint8_t type;
+  uint8_t from;
+  uint8_t ackType;
+  uint16_t seq;
+  uint8_t code;
+};
+#pragma pack(pop)
+
+enum : uint8_t {
+  PKT_TELEM = 0xA1,
+  PKT_CMD = 0xB1,
+  PKT_TEXT = 0xC1,
+  PKT_ACK = 0xD1,
+};
+
+enum : uint8_t {
+  NODE_CONTROLLER = 1,
+  NODE_VEHICLE = 2,
+};
+
+enum : uint8_t {
+  CMD_SET_THR = 1,
+  CMD_START = 2,
+  CMD_CLEAR = 3,
+  CMD_CALIBRATE = 4,
+  CMD_ADD_WP = 5,
+};
+
+enum : uint8_t {
+  DIR_STRAIGHT = 0,
+  DIR_LEFT = 1,
+  DIR_RIGHT = 2,
+  DIR_REACHED = 3,
+};
+
+int uiThrottleToEscUs(int uiUs) {
+  uiUs = constrain(uiUs, minThrottleUs, maxThrottleUs);
+  if (stopThrottleUs == minThrottleUs) return uiUs;
+  if (uiUs <= minThrottleUs) return stopThrottleUs;
+  return (int)map(uiUs, minThrottleUs, maxThrottleUs, stopThrottleUs, maxThrottleUs);
+}
+
+bool initLoRa() {
+  SPI.begin(LORA_SCK, LORA_MISO, LORA_MOSI, LORA_CS);
+  LoRa.setPins(LORA_CS, LORA_RST, LORA_DIO0);
+  if (!LoRa.begin(LORA_FREQUENCY_HZ)) return false;
+  LoRa.setSyncWord(0x12);
+  LoRa.setTxPower(20);
+  LoRa.setSpreadingFactor(9);
+  LoRa.setSignalBandwidth(250E3);
+  LoRa.setCodingRate4(5);
+  LoRa.setPreambleLength(8);
+  LoRa.enableCrc();
+  return true;
+}
+
+struct PidState {
+  float kp;
+  float ki;
+  float kd;
+  float integral;
+  float prevError;
+  unsigned long lastMs;
+};
+
+PidState headingPid = { 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0 };
+PidState yawRatePid = { 1.4f, 0.08f, 0.0f, 0.0f, 0.0f, 0 };
+
+struct Waypoint { double lat; double lng; };
+Waypoint path[50]; 
+int pathLen = 0;
+int currentWP = 0;
+
+// Heading filtering
+float filteredHeading = 0;
+float filterAlpha = 0.15; // Smoothing factor (0-1)
+unsigned long lastHeadingTime = 0;
+
+// Calibration mode variables
+bool calibrationMode = false;
+float magMinX = 0, magMaxX = 0;
+float magMinY = 0, magMaxY = 0;
+float magMinZ = 0, magMaxZ = 0;
+unsigned long calibrationStartTime = 0;
+
+// Bearing Indicator Structure
+struct BearingIndicator {
+  float targetBearing;      // Bearing to next waypoint
+  float currentHeading;     // Current compass heading
+  float relativeBearing;    // Relative bearing (target - current)
+  float crossTrackError;    // Lateral deviation from desired path
+  String directionText;     // Text direction (e.g., "LEFT", "RIGHT")
+  int turnIntensity;        // 0-100 scale for turn intensity
+  bool isReached;           // Waypoint reached flag
+};
+
+BearingIndicator bearingInfo;
+
+// Function prototypes
+void stopMotors();
+void setEscThrottlesUs(int leftUs, int rightUs);
+void driveWithBearing(float error);
+float calculateCrossTrackError(double lat1, double lon1, double lat2, double lon2, double curLat, double curLon);
+void updateBearingIndicator();
+void printNavigationInfo();
+float calculateTrueBearing(double lat1, double lon1, double lat2, double lon2);
+void calibrateCompass();
+bool initGyro();
+void updateGyro();
+bool loraSendAck(uint8_t ackOfType, uint16_t seq, uint8_t code);
+
+uint8_t telemGpsValid = 0;
+uint8_t telemGpsSats = 0;
+uint8_t telemIntensity = 0;
+uint8_t telemDirection = DIR_STRAIGHT;
+uint16_t cmdThrLUi = minThrottleUs;
+uint16_t cmdThrRUi = minThrottleUs;
+
+const char* directionTextFromEnum(uint8_t dir) {
+  switch (dir) {
+    case DIR_LEFT: return "LEFT";
+    case DIR_RIGHT: return "RIGHT";
+    case DIR_REACHED: return "REACHED";
+    default: return "STRAIGHT";
+  }
+}
+
+bool loraSendBytes(const uint8_t* data, size_t len) {
+  if (!loraOk) return false;
+  LoRa.idle();
+  LoRa.beginPacket();
+  LoRa.write(data, len);
+  bool ok = LoRa.endPacket() == 1;
+  LoRa.receive();
+  return ok;
+}
+
+bool loraSendCommand(uint8_t cmd, uint16_t thrLUi, uint16_t thrRUi, int32_t latE7, int32_t lonE7) {
+  CommandPacket p{};
+  p.type = PKT_CMD;
+  p.cmd = cmd;
+  p.latE7 = latE7;
+  p.lonE7 = lonE7;
+  p.thrL = thrLUi;
+  p.thrR = thrRUi;
+  return loraSendBytes((const uint8_t*)&p, sizeof(p));
+}
+
+bool loraSendTelemetry() {
+  TelemetryPacket p{};
+  p.type = PKT_TELEM;
+  p.latE7 = (int32_t)llround(curLat * 10000000.0);
+  p.lonE7 = (int32_t)llround(curLon * 10000000.0);
+  p.headDeciDeg = (int16_t)lround(curHead * 10.0f);
+  p.tbrngDeciDeg = (int16_t)lround(bearingInfo.targetBearing * 10.0f);
+  p.relBearingDeciDeg = (int16_t)lround(bearingInfo.relativeBearing * 10.0f);
+  p.distDeciM = (uint16_t)constrain((int)lround(distToWP * 10.0f), 0, 65535);
+  p.xteDeciM = (int16_t)constrain((int)lround(bearingInfo.crossTrackError * 10.0f), -32768, 32767);
+  p.wp = (uint8_t)constrain(currentWP, 0, 255);
+  p.thrL = (uint16_t)constrain(throttleLeftUs, 0, 65535);
+  p.thrR = (uint16_t)constrain(throttleRightUs, 0, 65535);
+  p.manual = (millis() < manualOverrideUntilMs) ? 1 : 0;
+  p.gpsValid = gps.location.isValid() ? 1 : 0;
+  p.gpsSats = gps.satellites.isValid() ? (uint8_t)constrain(gps.satellites.value(), 0, 255) : 0;
+  p.intensity = (uint8_t)constrain(bearingInfo.turnIntensity, 0, 100);
+  uint8_t dir = DIR_STRAIGHT;
+  if (bearingInfo.isReached) dir = DIR_REACHED;
+  else if (bearingInfo.directionText == "LEFT") dir = DIR_LEFT;
+  else if (bearingInfo.directionText == "RIGHT") dir = DIR_RIGHT;
+  p.direction = dir;
+  p.tempCentiC = (int16_t)constrain((int)lround(waterTempC * 100.0f), -32768, 32767);
+  p.tdsPpm = (uint16_t)constrain((int)lround(tdsValue), 0, 65535);
+  p.phCenti = (uint16_t)constrain((int)lround(phValue * 100.0f), 0, 1400);
+  return loraSendBytes((const uint8_t*)&p, sizeof(p));
+}
+
+void loraPollDashboard() {
+  int packetSize = LoRa.parsePacket();
+  if (packetSize != (int)sizeof(TelemetryPacket)) {
+    while (LoRa.available()) LoRa.read();
+    return;
+  }
+  TelemetryPacket p{};
+  int n = LoRa.readBytes((uint8_t*)&p, sizeof(p));
+  if (n != (int)sizeof(p) || p.type != PKT_TELEM) return;
+  lastLoraRxMs = millis();
+
+  curLat = (double)p.latE7 / 10000000.0;
+  curLon = (double)p.lonE7 / 10000000.0;
+  curHead = (float)p.headDeciDeg / 10.0f;
+  bearingInfo.targetBearing = (float)p.tbrngDeciDeg / 10.0f;
+  bearingInfo.relativeBearing = (float)p.relBearingDeciDeg / 10.0f;
+  distToWP = (float)p.distDeciM / 10.0f;
+  bearingInfo.crossTrackError = (float)p.xteDeciM / 10.0f;
+  currentWP = p.wp;
+  throttleLeftUs = p.thrL;
+  throttleRightUs = p.thrR;
+  manualOverrideUntilMs = p.manual ? (millis() + 500) : 0;
+
+  telemGpsValid = p.gpsValid;
+  telemGpsSats = p.gpsSats;
+  telemIntensity = p.intensity;
+  telemDirection = p.direction;
+  bearingInfo.turnIntensity = telemIntensity;
+  bearingInfo.directionText = String(directionTextFromEnum(telemDirection));
+}
+
+void loraPollVehicle() {
+  int packetSize = LoRa.parsePacket();
+  if (packetSize <= 0) return;
+
+  uint8_t type = (uint8_t)LoRa.read();
+
+  if (type == PKT_CMD) {
+    if (packetSize != (int)sizeof(CommandPacket)) {
+      while (LoRa.available()) LoRa.read();
+      return;
+    }
+    CommandPacket p{};
+    p.type = type;
+    int n = LoRa.readBytes(((uint8_t*)&p) + 1, sizeof(p) - 1);
+    if (n != (int)sizeof(p) - 1) return;
+
+    lastLoraRxMs = millis();
+    loraCmdRxCount++;
+    lastCmdRx = p.cmd;
+
+    if (p.cmd == CMD_SET_THR) {
+      int leftUs = uiThrottleToEscUs((int)p.thrL);
+      int rightUs = uiThrottleToEscUs((int)p.thrR);
+      setEscThrottlesUs(leftUs, rightUs);
+      return;
+    }
+    if (p.cmd == CMD_START) {
+      motorsEnabled = true;
+      currentWP = 0;
+      loraSendAck(PKT_CMD, p.seq, p.cmd);
+      return;
+    }
+    if (p.cmd == CMD_CLEAR) {
+      pathLen = 0;
+      currentWP = 0;
+      motorsEnabled = false;
+      stopMotors();
+      loraSendAck(PKT_CMD, p.seq, p.cmd);
+      return;
+    }
+    if (p.cmd == CMD_CALIBRATE) {
+      if (magPresent) calibrateCompass();
+      loraSendAck(PKT_CMD, p.seq, p.cmd);
+      return;
+    }
+    if (p.cmd == CMD_ADD_WP) {
+      if (pathLen < 50) {
+        path[pathLen].lat = (double)p.latE7 / 10000000.0;
+        path[pathLen].lng = (double)p.lonE7 / 10000000.0;
+        pathLen++;
+      }
+      loraSendAck(PKT_CMD, p.seq, p.cmd);
+      return;
+    }
+    return;
+  }
+
+  if (type == PKT_TEXT) {
+    if (packetSize < 3) {
+      while (LoRa.available()) LoRa.read();
+      return;
+    }
+    uint8_t from = (uint8_t)LoRa.read();
+    uint8_t len = (uint8_t)LoRa.read();
+    if (len > 60) len = 60;
+    char msg[61];
+    int n = LoRa.readBytes((uint8_t*)msg, len);
+    if (n < 0) n = 0;
+    if (n > 60) n = 60;
+    msg[n] = 0;
+    lastLoraRxMs = millis();
+    Serial.print("LoRa TEXT from ");
+    Serial.print((int)from);
+    Serial.print(": ");
+    Serial.println(msg);
+    while (LoRa.available()) LoRa.read();
+    loraSendAck(PKT_TEXT, 0, from);
+    return;
+  }
+
+  while (LoRa.available()) LoRa.read();
+}
+bool loraSendText(const char* msg, uint8_t len) {
+  if (!msg) return false;
+  if (len == 0) return false;
+  if (len > 60) len = 60;
+  uint8_t buf[3 + 60];
+  buf[0] = PKT_TEXT;
+  buf[1] = NODE_VEHICLE;
+  buf[2] = len;
+  memcpy(&buf[3], msg, len);
+  return loraSendBytes(buf, 3 + len);
+}
+
+bool loraSendAck(uint8_t ackOfType, uint16_t seq, uint8_t code) {
+  AckPacket a{};
+  a.type = PKT_ACK;
+  a.from = NODE_VEHICLE;
+  a.ackType = ackOfType;
+  a.seq = seq;
+  a.code = code;
+  return loraSendBytes((const uint8_t*)&a, sizeof(a));
+}
+
+void handleSerialChat() {
+  static char line[80];
+  static uint8_t idx = 0;
+  while (Serial.available() > 0) {
+    char c = (char)Serial.read();
+    if (c == '\r') continue;
+    if (c == '\n') {
+      if (idx > 0) {
+        loraSendText(line, idx);
+        idx = 0;
+      }
+      continue;
+    }
+    if (idx < sizeof(line) - 1) {
+      line[idx++] = c;
+    }
+  }
+}
+
+// --- MOTOR CONTROL FUNCTIONS ---
+int speedToThrottleUs(int speed) {
+  speed = constrain(speed, 0, 255);
+  return (int)map(speed, 0, 255, stopThrottleUs, maxThrottleUs);
+}
+
+void resetControlLoops() {
+  headingPid.integral = 0;
+  headingPid.prevError = 0;
+  headingPid.lastMs = 0;
+  yawRatePid.integral = 0;
+  yawRatePid.prevError = 0;
+  yawRatePid.lastMs = 0;
+}
+
+void setEscThrottlesUs(int leftUs, int rightUs) {
+  leftUs = constrain(leftUs, minThrottleUs, maxThrottleUs);
+  rightUs = constrain(rightUs, minThrottleUs, maxThrottleUs);
+  leftUs = max(leftUs, stopThrottleUs);
+  rightUs = max(rightUs, stopThrottleUs);
+  throttleLeftUs = leftUs;
+  throttleRightUs = rightUs;
+  escLeft.writeMicroseconds(throttleLeftUs);
+  escRight.writeMicroseconds(throttleRightUs);
+  manualOverrideUntilMs = millis() + 3000;
+  resetControlLoops();
+}
+
+void stopMotors() {
+  throttleLeftUs = stopThrottleUs;
+  throttleRightUs = stopThrottleUs;
+  escLeft.writeMicroseconds(stopThrottleUs);
+  escRight.writeMicroseconds(stopThrottleUs);
+  resetControlLoops();
+}
+
+void armEscs() {
+  unsigned long startMs = millis();
+  while (millis() - startMs < 3000) {
+    escLeft.writeMicroseconds(stopThrottleUs);
+    escRight.writeMicroseconds(stopThrottleUs);
+    delay(20);
+  }
+}
+
+// Enhanced drive function with bearing-based steering
+void driveWithBearing(float error) {
+  if (!motorsEnabled || pathLen == 0) { 
+    stopMotors(); 
+    return; 
+  }
+  
+  float headingError = bearingInfo.relativeBearing;
+  if (abs(headingError) < 2.0f) headingError = 0.0f;
+
+  float crossTrackHeadingAdj = constrain(bearingInfo.crossTrackError / 5.0f, -12.0f, 12.0f);
+  headingError += crossTrackHeadingAdj;
+
+  unsigned long nowMs = millis();
+  float dt = 0.0f;
+  if (headingPid.lastMs != 0) dt = (nowMs - headingPid.lastMs) / 1000.0f;
+  headingPid.lastMs = nowMs;
+  if (dt < 0.005f) dt = 0.005f;
+  if (dt > 0.2f) dt = 0.2f;
+
+  float maxYawRateDegS = 90.0f;
+  headingPid.integral += headingError * dt;
+  headingPid.integral = constrain(headingPid.integral, -80.0f, 80.0f);
+  float desiredYawRateDegS = headingPid.kp * headingError + headingPid.ki * headingPid.integral;
+  desiredYawRateDegS = constrain(desiredYawRateDegS, -maxYawRateDegS, maxYawRateDegS);
+
+  float yawRateMeas = gyroYawRateZDegS;
+  float yawRateError = desiredYawRateDegS - yawRateMeas;
+
+  yawRatePid.integral += yawRateError * dt;
+  yawRatePid.integral = constrain(yawRatePid.integral, -250.0f, 250.0f);
+  float yawRateDeriv = (yawRateError - yawRatePid.prevError) / dt;
+  yawRatePid.prevError = yawRateError;
+  float steeringDelta = yawRatePid.kp * yawRateError + yawRatePid.ki * yawRatePid.integral + yawRatePid.kd * yawRateDeriv;
+  steeringDelta = constrain(steeringDelta, -120.0f, 120.0f);
+
+  int baseSpeed = 185;
+  if (abs(headingError) > 45.0f) baseSpeed = 150;
+
+  if (!gyroPresent) {
+    steeringDelta = constrain(headingError * 2.5f + constrain(bearingInfo.crossTrackError / 5.0f, -30.0f, 30.0f), -120.0f, 120.0f);
+  }
+
+  int leftSpeed = constrain((int)(baseSpeed + steeringDelta), 0, 255);
+  int rightSpeed = constrain((int)(baseSpeed - steeringDelta), 0, 255);
+
+  int leftUs = speedToThrottleUs(leftSpeed);
+  int rightUs = speedToThrottleUs(rightSpeed);
+  throttleLeftUs = leftUs;
+  throttleRightUs = rightUs;
+  escLeft.writeMicroseconds(leftUs);
+  escRight.writeMicroseconds(rightUs);
+}
+
+// --- NAVIGATION FUNCTIONS ---
+
+// Calculate cross-track error (distance from line between waypoints)
+float calculateCrossTrackError(double lat1, double lon1, double lat2, double lon2, double curLat, double curLon) {
+  // Convert to radians
+  double lat1_rad = lat1 * M_PI / 180.0;
+  double lon1_rad = lon1 * M_PI / 180.0;
+  double lat2_rad = lat2 * M_PI / 180.0;
+  double lon2_rad = lon2 * M_PI / 180.0;
+  double curLat_rad = curLat * M_PI / 180.0;
+  double curLon_rad = curLon * M_PI / 180.0;
+  
+  // Calculate bearing from WP1 to WP2
+  double delta_lon = lon2_rad - lon1_rad;
+  double y = sin(delta_lon) * cos(lat2_rad);
+  double x = cos(lat1_rad) * sin(lat2_rad) - sin(lat1_rad) * cos(lat2_rad) * cos(delta_lon);
+  double bearing_wp1_to_wp2 = atan2(y, x);
+  
+  // Calculate bearing from WP1 to current position
+  delta_lon = curLon_rad - lon1_rad;
+  y = sin(delta_lon) * cos(curLat_rad);
+  x = cos(lat1_rad) * sin(curLat_rad) - sin(lat1_rad) * cos(curLat_rad) * cos(delta_lon);
+  double bearing_wp1_to_current = atan2(y, x);
+  
+  // Calculate distance from WP1 to current position
+  double distance_to_wp1 = TinyGPSPlus::distanceBetween(lat1, lon1, curLat, curLon);
+  
+  // Calculate cross-track distance
+  double cross_track = asin(sin(distance_to_wp1 / 6371000.0) * 
+                           sin(bearing_wp1_to_current - bearing_wp1_to_wp2)) * 6371000.0;
+  
+  return cross_track;
+}
+
+// Enhanced bearing calculation with declination and true north correction
+float calculateTrueBearing(double lat1, double lon1, double lat2, double lon2) {
+  float bearing = (float)TinyGPSPlus::courseTo(lat1, lon1, lat2, lon2);
+  
+  // Apply magnetic declination to convert to magnetic bearing
+  // The compass reads magnetic north, so we need to adjust the target bearing
+  // to magnetic north for comparison
+  float magneticBearing = bearing - (declinationAngle * 180 / M_PI);
+  
+  // Normalize to 0-360
+  if (magneticBearing < 0) magneticBearing += 360;
+  if (magneticBearing >= 360) magneticBearing -= 360;
+  
+  return magneticBearing;
+}
+
+// Update bearing indicator with current navigation data
+void updateBearingIndicator() {
+  if (pathLen > 0 && currentWP < pathLen && gps.location.isValid()) {
+    // Calculate target bearing to next waypoint with declination correction
+    bearingInfo.targetBearing = calculateTrueBearing(
+      curLat, curLon, 
+      path[currentWP].lat, path[currentWP].lng
+    );
+    
+    // Store current heading
+    bearingInfo.currentHeading = curHead;
+    
+    // Calculate relative bearing (normalized to -180 to 180)
+    bearingInfo.relativeBearing = bearingInfo.targetBearing - bearingInfo.currentHeading;
+    if (bearingInfo.relativeBearing > 180) bearingInfo.relativeBearing -= 360;
+    if (bearingInfo.relativeBearing < -180) bearingInfo.relativeBearing += 360;
+    
+    // Calculate cross-track error (distance from desired path line)
+    if (currentWP > 0) {
+      bearingInfo.crossTrackError = calculateCrossTrackError(
+        path[currentWP-1].lat, path[currentWP-1].lng,
+        path[currentWP].lat, path[currentWP].lng,
+        curLat, curLon
+      );
+    } else {
+      bearingInfo.crossTrackError = 0;
+    }
+    
+    // Determine direction text and turn intensity
+    float absError = abs(bearingInfo.relativeBearing);
+    if (absError < 5) {
+      bearingInfo.directionText = "STRAIGHT";
+      bearingInfo.turnIntensity = 0;
+    } else if (bearingInfo.relativeBearing > 0) {
+      bearingInfo.directionText = "RIGHT";
+      bearingInfo.turnIntensity = (int)map(absError, 0, 180, 0, 100);
+    } else {
+      bearingInfo.directionText = "LEFT";
+      bearingInfo.turnIntensity = (int)map(absError, 0, 180, 0, 100);
+    }
+    
+    // Check if waypoint is reached
+    bearingInfo.isReached = (distToWP < 2.5);
+    
+  } else {
+    // No active navigation
+    bearingInfo.targetBearing = 0;
+    bearingInfo.relativeBearing = 0;
+    bearingInfo.crossTrackError = 0;
+    bearingInfo.directionText = "IDLE";
+    bearingInfo.turnIntensity = 0;
+    bearingInfo.isReached = false;
+  }
+}
+
+// Print navigation info to Serial for debugging
+void printNavigationInfo() {
+  Serial.println("========================================");
+  Serial.println("NAVIGATION STATUS");
+  Serial.println("========================================");
+  
+  if (pathLen > 0 && currentWP < pathLen) {
+    Serial.print("Waypoint "); Serial.print(currentWP + 1);
+    Serial.print("/"); Serial.println(pathLen);
+    
+    Serial.print("Target Bearing: ");
+    Serial.print(bearingInfo.targetBearing, 1);
+    Serial.println("°");
+    
+    Serial.print("Current Heading: ");
+    Serial.print(bearingInfo.currentHeading, 1);
+    Serial.println("°");
+    
+    Serial.print("Relative Bearing: ");
+    Serial.print(bearingInfo.relativeBearing, 1);
+    Serial.print("° ");
+    Serial.println(bearingInfo.directionText);
+    
+    Serial.print("Turn Intensity: ");
+    Serial.println(bearingInfo.turnIntensity);
+    
+    Serial.print("Distance to WP: ");
+    Serial.print(distToWP, 1);
+    Serial.println(" m");
+    
+    Serial.print("Cross-track Error: ");
+    Serial.print(bearingInfo.crossTrackError, 1);
+    Serial.println(" m");
+    
+    if (bearingInfo.isReached) {
+      Serial.println("*** WAYPOINT REACHED ***");
+    }
+  } else {
+    Serial.println("No active navigation");
+  }
+  Serial.println("========================================");
+}
+
+// --- COMPASS CALIBRATION FUNCTION ---
+void calibrateCompass() {
+  if (!magPresent) {
+    Serial.println("Compass not detected, cannot calibrate.");
+    return;
+  }
+  Serial.println("=== COMPASS CALIBRATION MODE ===");
+  Serial.println("Rotate the robot in all directions for 30 seconds...");
+  Serial.println("Make sure to rotate it in a figure-8 pattern and around all axes");
+  
+  // Read initial values to initialize min/max
+  sensors_event_t initEvent;
+  mag.getEvent(&initEvent);
+  magMinX = magMaxX = initEvent.magnetic.x;
+  magMinY = magMaxY = initEvent.magnetic.y;
+  magMinZ = magMaxZ = initEvent.magnetic.z;
+  
+  calibrationMode = true;
+  calibrationStartTime = millis();
+  
+  // Collect data for 30 seconds
+  while (millis() - calibrationStartTime < 30000) {
+    sensors_event_t event;
+    mag.getEvent(&event);
+    
+    // Update min/max for X
+    if (event.magnetic.x < magMinX) magMinX = event.magnetic.x;
+    if (event.magnetic.x > magMaxX) magMaxX = event.magnetic.x;
+    
+    // Update min/max for Y
+    if (event.magnetic.y < magMinY) magMinY = event.magnetic.y;
+    if (event.magnetic.y > magMaxY) magMaxY = event.magnetic.y;
+    
+    // Update min/max for Z
+    if (event.magnetic.z < magMinZ) magMinZ = event.magnetic.z;
+    if (event.magnetic.z > magMaxZ) magMaxZ = event.magnetic.z;
+    
+    // Calculate real-time offsets
+    float tempOffsetX = (magMaxX + magMinX) / 2.0;
+    float tempOffsetY = (magMaxY + magMinY) / 2.0;
+    
+    // Show live heading during calibration with proper normalization
+    float x_cal = event.magnetic.x - tempOffsetX;
+    float y_cal = event.magnetic.y - tempOffsetY;
+    float heading = atan2(y_cal, x_cal);
+    heading += declinationAngle;
+    // Normalize to 0-360 degrees
+    if(heading < 0) heading += 2*PI;
+    if(heading >= 2*PI) heading -= 2*PI;
+    float headingDeg = heading * 180/M_PI;
+    
+    Serial.print("Time: ");
+    Serial.print((millis() - calibrationStartTime) / 1000);
+    Serial.print("s | X: ");
+    Serial.print(event.magnetic.x);
+    Serial.print(" | Y: ");
+    Serial.print(event.magnetic.y);
+    Serial.print(" | Heading: ");
+    Serial.print(headingDeg, 1);
+    Serial.println("°");
+    
+    delay(100);
+  }
+  
+  // Calculate final offsets
+  magOffsetX = (magMaxX + magMinX) / 2.0;
+  magOffsetY = (magMaxY + magMinY) / 2.0;
+  magOffsetZ = (magMaxZ + magMinZ) / 2.0;
+  
+  // Calculate calibration scale factors (for hard iron compensation)
+  float magRangeX = magMaxX - magMinX;
+  float magRangeY = magMaxY - magMinY;
+  float magRangeZ = magMaxZ - magMinZ;
+  float avgRange = (magRangeX + magRangeY + magRangeZ) / 3.0;
+  
+  scaleX = avgRange / magRangeX;
+  scaleY = avgRange / magRangeY;
+  scaleZ = avgRange / magRangeZ;
+  
+  calibrationMode = false;
+  
+  Serial.println("\n=== CALIBRATION COMPLETE ===");
+  Serial.println("Add these values to your code:");
+  Serial.println("----------------------------------------");
+  Serial.print("magOffsetX = ");
+  Serial.println(magOffsetX, 2);
+  Serial.print("magOffsetY = ");
+  Serial.println(magOffsetY, 2);
+  Serial.print("magOffsetZ = ");
+  Serial.println(magOffsetZ, 2);
+  Serial.println("----------------------------------------");
+  Serial.print("scaleX = ");
+  Serial.println(scaleX, 3);
+  Serial.print("scaleY = ");
+  Serial.println(scaleY, 3);
+  Serial.print("scaleZ = ");
+  Serial.println(scaleZ, 3);
+  Serial.println("----------------------------------------");
+  Serial.print("magMinX = ");
+  Serial.print(magMinX, 2);
+  Serial.print(" | magMaxX = ");
+  Serial.println(magMaxX, 2);
+  Serial.print("magMinY = ");
+  Serial.print(magMinY, 2);
+  Serial.print(" | magMaxY = ");
+  Serial.println(magMaxY, 2);
+  Serial.println("----------------------------------------");
+  
+  // Test the calibration with proper normalization
+  Serial.println("\nTesting calibration...");
+  for(int i = 0; i < 10; i++) {
+    sensors_event_t testEvent;
+    mag.getEvent(&testEvent);
+    
+    float testX = (testEvent.magnetic.x - magOffsetX) * scaleX;
+    float testY = (testEvent.magnetic.y - magOffsetY) * scaleY;
+    float testHeading = atan2(testY, testX);
+    testHeading += declinationAngle;
+    // Normalize to 0-360 degrees
+    if(testHeading < 0) testHeading += 2*PI;
+    if(testHeading >= 2*PI) testHeading -= 2*PI;
+    float testHeadingDeg = testHeading * 180/M_PI;
+    
+    Serial.print("Calibrated Heading: ");
+    Serial.print(testHeadingDeg, 1);
+    Serial.println("°");
+    delay(500);
+  }
+  
+  Serial.println("\nCalibration complete. You can now use these values.");
+}
+
+static bool i2cDevicePresent(uint8_t addr) {
+  Wire.beginTransmission(addr);
+  return Wire.endTransmission() == 0;
+}
+
+static bool i2cWrite8(uint8_t addr, uint8_t reg, uint8_t val) {
+  Wire.beginTransmission(addr);
+  Wire.write(reg);
+  Wire.write(val);
+  return Wire.endTransmission() == 0;
+}
+
+static bool i2cReadBytes(uint8_t addr, uint8_t reg, uint8_t* out, size_t len) {
+  Wire.beginTransmission(addr);
+  Wire.write(reg);
+  if (Wire.endTransmission(false) != 0) return false;
+  size_t got = Wire.requestFrom((int)addr, (int)len);
+  if (got != len) return false;
+  for (size_t i = 0; i < len; i++) out[i] = (uint8_t)Wire.read();
+  return true;
+}
+
+bool initGyro() {
+  uint8_t addr = 0x68;
+  if (!i2cDevicePresent(addr)) {
+    addr = 0x69;
+    if (!i2cDevicePresent(addr)) return false;
+  }
+  gyroAddr = addr;
+  if (!i2cWrite8(gyroAddr, 0x6B, 0x00)) return false;
+  if (!i2cWrite8(gyroAddr, 0x1B, 0x00)) return false;
+  if (!i2cWrite8(gyroAddr, 0x1A, 0x03)) return false;
+
+  float sum = 0.0f;
+  int samples = 300;
+  for (int i = 0; i < samples; i++) {
+    uint8_t buf[2];
+    if (i2cReadBytes(gyroAddr, 0x47, buf, 2)) {
+      int16_t raw = (int16_t)((buf[0] << 8) | buf[1]);
+      float degS = ((float)raw) / 131.0f;
+      sum += degS;
+    }
+    delay(5);
+  }
+  gyroYawBiasZDegS = sum / (float)samples;
+  gyroYawRateZDegS = 0.0f;
+  return true;
+}
+
+void updateGyro() {
+  if (!gyroPresent) {
+    gyroYawRateZDegS = 0.0f;
+    return;
+  }
+  uint8_t buf[2];
+  if (!i2cReadBytes(gyroAddr, 0x47, buf, 2)) return;
+  int16_t raw = (int16_t)((buf[0] << 8) | buf[1]);
+  float degS = ((float)raw) / 131.0f;
+  gyroYawRateZDegS = degS - gyroYawBiasZDegS;
+}
+
+#if 0
+// --- WEB DASHBOARD (Enhanced with Bearing Information and Auto-Zoom) ---
+const char index_html[] PROGMEM = R"rawliteral(
+<!DOCTYPE html>
+<html>
+<head>
+  <title>Water Monitoring Dashboard</title>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <style>
+    :root {
+      --bg0: #f2f6ff;
+      --bg1: #e8f7ff;
+      --card: #ffffff;
+      --text: #0f172a;
+      --muted: #64748b;
+      --border: rgba(15, 23, 42, 0.10);
+      --shadow: 0 12px 32px rgba(15, 23, 42, 0.08);
+      --accent: #2563eb;
+      --accent2: #06b6d4;
+      --danger: #ef4444;
+      --warn: #f59e0b;
+      --success: #10b981;
+      --chip: rgba(37, 99, 235, 0.10);
+      --chipText: #1d4ed8;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+      --sans: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Arial, "Noto Sans", "Liberation Sans", sans-serif;
+      --radius: 16px;
+    }
+
+    * { box-sizing: border-box; }
+    html, body { height: 100%; }
+    body {
+      margin: 0;
+      font-family: var(--sans);
+      color: var(--text);
+      background: radial-gradient(1200px 700px at 20% 10%, var(--bg1), var(--bg0));
+    }
+
+    .app {
+      min-height: 100%;
+      display: grid;
+      grid-template-columns: 1fr;
+    }
+
+    .sidebar {
+      padding: 20px;
+      background: rgba(255, 255, 255, 0.65);
+      border-right: 1px solid var(--border);
+      backdrop-filter: blur(10px);
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    .brand {
+      display: grid;
+      gap: 6px;
+      padding: 14px 14px 12px 14px;
+      border-radius: var(--radius);
+      background: linear-gradient(135deg, rgba(37, 99, 235, 0.12), rgba(6, 182, 212, 0.10));
+      border: 1px solid rgba(37, 99, 235, 0.18);
+    }
+    .brand .kicker { font-size: 12px; color: var(--muted); letter-spacing: 0.08em; text-transform: uppercase; }
+    .brand .title { font-size: 16px; font-weight: 800; }
+
+    .nav { display: grid; gap: 8px; }
+    .nav-item {
+      text-decoration: none;
+      color: var(--text);
+      padding: 10px 12px;
+      border-radius: 12px;
+      border: 1px solid transparent;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      transition: background 0.12s ease, border-color 0.12s ease;
+    }
+    .nav-item:hover { background: rgba(15, 23, 42, 0.04); border-color: var(--border); }
+    .nav-item.active { background: rgba(37, 99, 235, 0.10); border-color: rgba(37, 99, 235, 0.20); color: #1d4ed8; font-weight: 700; }
+
+    .sidebar-card {
+      margin-top: auto;
+      padding: 14px;
+      border-radius: var(--radius);
+      background: var(--card);
+      border: 1px solid var(--border);
+      box-shadow: var(--shadow);
+      display: grid;
+      gap: 10px;
+    }
+
+    .meta-row { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+    .meta-label { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.08em; }
+    .meta-value { font-weight: 800; }
+
+    .note {
+      font-size: 12px;
+      color: var(--muted);
+      line-height: 1.35;
+      border-top: 1px solid var(--border);
+      padding-top: 10px;
+    }
+
+    .main {
+      padding: 22px 22px 26px 22px;
+      display: grid;
+      grid-template-rows: auto 1fr;
+      gap: 18px;
+    }
+
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 18px;
+    }
+
+    .topbar-title { display: grid; gap: 6px; }
+    .topbar-title .kicker { font-size: 12px; color: var(--muted); letter-spacing: 0.08em; text-transform: uppercase; }
+    .topbar-title .heading { font-size: 24px; font-weight: 900; }
+
+    .topbar-right { display: flex; align-items: center; gap: 12px; }
+
+    .gps-status {
+      padding: 8px 12px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: rgba(255, 255, 255, 0.75);
+      font-size: 12px;
+      font-weight: 700;
+    }
+    .gps-fixed { border-color: rgba(16, 185, 129, 0.35); background: rgba(16, 185, 129, 0.12); color: #047857; }
+    .gps-no-fix { border-color: rgba(239, 68, 68, 0.35); background: rgba(239, 68, 68, 0.10); color: #b91c1c; }
+    .pill {
+      padding: 8px 12px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: rgba(255, 255, 255, 0.75);
+      display: flex;
+      align-items: baseline;
+      gap: 8px;
+    }
+    .pill-label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.08em; font-weight: 800; }
+    .pill-value { font-family: var(--mono); font-weight: 900; }
+
+    .grid {
+      height: 100%;
+      display: grid;
+      grid-template-columns: 1.15fr 1.4fr;
+      grid-template-rows: minmax(0, 1fr) auto;
+      gap: 18px;
+    }
+
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow);
+      overflow: hidden;
+    }
+
+    .card-inner {
+      padding: 18px;
+      height: 100%;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .card-header { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
+    .card-title { font-size: 14px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); font-weight: 800; }
+    .card-subtitle { font-size: 12px; color: var(--muted); }
+
+    .metrics {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+    }
+
+    .metric {
+      padding: 12px;
+      border-radius: 14px;
+      border: 1px solid var(--border);
+      background: rgba(15, 23, 42, 0.02);
+      display: grid;
+      gap: 6px;
+      min-width: 0;
+    }
+
+    .metric-label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.08em; }
+    .val { font-family: var(--mono); font-weight: 900; font-size: 16px; color: var(--accent); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .val-warn { color: #b45309; }
+
+    .intensity-wrap { display: grid; gap: 8px; }
+    .intensity-bar { width: 100%; height: 10px; background: rgba(15, 23, 42, 0.10); border-radius: 999px; overflow: hidden; }
+    .intensity-fill { height: 100%; background: linear-gradient(90deg, rgba(37, 99, 235, 0.60), rgba(6, 182, 212, 0.85)); transition: width 0.2s ease; }
+
+    .divider { height: 1px; background: var(--border); }
+
+    .bearing-visual {
+      padding: 12px;
+      border-radius: 14px;
+      border: 1px solid var(--border);
+      background: linear-gradient(135deg, rgba(37, 99, 235, 0.07), rgba(6, 182, 212, 0.06));
+      display: grid;
+      gap: 10px;
+    }
+    .bearing-track {
+      position: relative;
+      height: 14px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: rgba(255, 255, 255, 0.75);
+      overflow: hidden;
+    }
+    .bearing-track::before {
+      content: "";
+      position: absolute;
+      inset: 0;
+      background: linear-gradient(90deg, rgba(37, 99, 235, 0.10), rgba(6, 182, 212, 0.12));
+    }
+    .bearing-center {
+      position: absolute;
+      left: 50%;
+      top: 0;
+      bottom: 0;
+      width: 2px;
+      transform: translateX(-50%);
+      background: rgba(15, 23, 42, 0.35);
+      z-index: 2;
+    }
+    .bearing-cursor {
+      position: absolute;
+      top: 50%;
+      width: 0;
+      height: 0;
+      transform: translate(-50%, -50%);
+      border-left: 7px solid transparent;
+      border-right: 7px solid transparent;
+      border-bottom: 10px solid rgba(37, 99, 235, 0.95);
+      filter: drop-shadow(0 4px 10px rgba(37, 99, 235, 0.35));
+      z-index: 3;
+    }
+    .bearing-caption {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 12px;
+      font-family: var(--mono);
+      font-weight: 900;
+      color: var(--text);
+    }
+    .bearing-caption .muted {
+      font-family: var(--sans);
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    .map-card { grid-row: 1 / span 2; grid-column: 2; }
+    .map { flex: 1; min-height: 320px; border-radius: 14px; border: 1px solid var(--border); }
+
+    .map-actions { display: flex; flex-wrap: wrap; gap: 10px; }
+    .chip {
+      border: 1px solid rgba(37, 99, 235, 0.20);
+      background: var(--chip);
+      color: var(--chipText);
+      border-radius: 999px;
+      padding: 8px 12px;
+      font-weight: 800;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .chip:hover { background: rgba(37, 99, 235, 0.14); }
+
+    .btn-row { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+    .btn {
+      border: 1px solid var(--border);
+      background: rgba(15, 23, 42, 0.02);
+      color: var(--text);
+      border-radius: 14px;
+      padding: 12px;
+      font-weight: 900;
+      cursor: pointer;
+    }
+    .btn:hover { background: rgba(15, 23, 42, 0.04); }
+    .btn-primary { background: rgba(16, 185, 129, 0.14); border-color: rgba(16, 185, 129, 0.30); color: #065f46; }
+    .btn-danger { background: rgba(239, 68, 68, 0.12); border-color: rgba(239, 68, 68, 0.28); color: #991b1b; }
+    .btn-warning { background: rgba(245, 158, 11, 0.14); border-color: rgba(245, 158, 11, 0.30); color: #92400e; }
+
+    .throttle-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+
+    input[type=range] {
+      width: 100%;
+      accent-color: var(--accent);
+    }
+
+    .throttle-box {
+      border-radius: 16px;
+      border: 1px solid rgba(15, 23, 42, 0.14);
+      background: linear-gradient(180deg, rgba(15, 23, 42, 0.92), rgba(30, 41, 59, 0.90));
+      color: rgba(255, 255, 255, 0.92);
+      padding: 14px;
+      display: grid;
+      gap: 12px;
+    }
+    .throttle-head {
+      font-size: 12px;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: rgba(226, 232, 240, 0.90);
+      font-weight: 900;
+    }
+    .throttle-values {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 12px;
+    }
+    .throttle-col { display: grid; gap: 6px; min-width: 0; }
+    .throttle-label {
+      font-size: 11px;
+      color: rgba(226, 232, 240, 0.70);
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      font-weight: 800;
+    }
+    .throttle-value {
+      font-family: var(--mono);
+      font-weight: 900;
+      color: #fbbf24;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .sync-check {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 12px;
+      font-weight: 900;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: rgba(226, 232, 240, 0.85);
+      user-select: none;
+      padding: 10px 12px;
+      border-radius: 12px;
+      border: 1px solid rgba(168, 85, 247, 0.35);
+      background: rgba(168, 85, 247, 0.10);
+      width: fit-content;
+    }
+    .sync-check input { width: 16px; height: 16px; accent-color: #a855f7; }
+    .throttle-slider { display: grid; gap: 8px; }
+    .throttle-slider-label {
+      font-size: 12px;
+      font-weight: 900;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: rgba(226, 232, 240, 0.75);
+    }
+    .throttle-box input[type=range] { accent-color: #a855f7; }
+
+    .leaflet-container { border-radius: 14px; }
+    .leaflet-control-container .leaflet-control { box-shadow: none; border: 1px solid var(--border); }
+    .leaflet-control-zoom a { color: var(--text); }
+
+    @media (max-width: 980px) {
+      .app { grid-template-columns: 1fr; }
+      .grid { grid-template-columns: 1fr; grid-template-rows: auto auto auto; }
+      .map-card { grid-row: auto; grid-column: auto; }
+      .btn-row { grid-template-columns: 1fr; }
+      .throttle-grid { grid-template-columns: 1fr; }
+      .metrics { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <main class="main">
+      <header class="topbar">
+        <div class="topbar-title">
+          <div class="kicker">USV Ground Control</div>
+          <div class="heading">Water Monitoring Dashboard</div>
+        </div>
+        <div class="topbar-right">
+          <div id="gpsStatus" class="gps-status gps-no-fix">GPS: No Fix</div>
+          <div class="pill"><div class="pill-label">Status</div><div id="stat" class="pill-value">IDLE</div></div>
+          <div class="pill"><div class="pill-label">Last Comms</div><div id="time" class="pill-value">---</div></div>
+        </div>
+      </header>
+
+      <section class="grid">
+        <div class="card">
+          <div class="card-inner">
+            <div class="card-header">
+              <div class="card-title">Live Telemetry</div>
+              <div id="prog" class="card-subtitle">---</div>
+            </div>
+
+            <div class="metrics">
+              <div class="metric"><div class="metric-label">Compass Heading</div><div id="head" class="val">---</div></div>
+              <div class="metric"><div class="metric-label">Target Bearing</div><div id="tbrng" class="val val-warn">---</div></div>
+              <div class="metric"><div class="metric-label">Relative Bearing</div><div id="relBearing" class="val val-warn">---</div></div>
+              <div class="metric"><div class="metric-label">Steering Error</div><div id="err" class="val">---</div></div>
+              <div class="metric"><div class="metric-label">Direction</div><div id="direction" class="val">---</div></div>
+              <div class="metric">
+                <div class="metric-label">Turn Intensity</div>
+                <div id="intensity" class="val">---</div>
+                <div class="intensity-wrap">
+                  <div class="intensity-bar"><div id="intensityFill" class="intensity-fill" style="width: 0%"></div></div>
+                </div>
+              </div>
+              <div class="metric"><div class="metric-label">Cross-track Error</div><div id="xte" class="val">---</div></div>
+              <div class="metric"><div class="metric-label">Dist to Node</div><div id="dist" class="val">---</div></div>
+              <div class="metric"><div class="metric-label">Latitude</div><div id="lat" class="val">---</div></div>
+              <div class="metric"><div class="metric-label">Longitude</div><div id="lon" class="val">---</div></div>
+              <div class="metric"><div class="metric-label">Active Node</div><div id="wp" class="val">---</div></div>
+            </div>
+
+            <div class="divider"></div>
+            <div>
+              <div class="metric-label">Bearing Indicator</div>
+              <div id="bearingVisual" class="bearing-visual">---</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card map-card">
+          <div class="card-inner">
+            <div class="card-header">
+              <div class="card-title">Track View</div>
+              <div class="card-subtitle">Tap map to add waypoints</div>
+            </div>
+            <div id="map" class="map"></div>
+            <div class="map-actions">
+              <button class="chip" onclick="centerAndZoom()">Center</button>
+              <button class="chip" onclick="zoomToFit()">Zoom to Fit</button>
+              <button class="chip" onclick="toggleAutoZoom()" id="autoZoomBtn">Auto-Zoom: OFF</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-inner">
+            <div class="card-header">
+              <div class="card-title">Control Center</div>
+              <div class="card-subtitle">Manual throttle and mission controls</div>
+            </div>
+
+            <div class="btn-row">
+              <button class="btn btn-primary" onclick="fetch('/start')">Start Mission</button>
+              <button class="btn btn-danger" onclick="stopReset()">Stop / Reset</button>
+              <button class="btn btn-warning" onclick="startCalibration()">Calibrate Compass</button>
+            </div>
+
+            <div class="divider"></div>
+            <div class="throttle-box">
+              <div class="throttle-head">Manual Throttle (ESC)</div>
+              <div class="throttle-values">
+                <div class="throttle-col">
+                  <div class="throttle-label">Left (µs)</div>
+                  <div id="thrLeftVal" class="throttle-value">---</div>
+                </div>
+                <div class="throttle-col">
+                  <div class="throttle-label">Right (µs)</div>
+                  <div id="thrRightVal" class="throttle-value">---</div>
+                </div>
+                <div class="throttle-col">
+                  <div class="throttle-label">Manual Override</div>
+                  <div id="manualOverrideVal" class="throttle-value">---</div>
+                </div>
+              </div>
+
+              <label class="sync-check">
+                <input type="checkbox" id="syncEnabled" onchange="onSyncToggle(this.checked)">
+                Sync
+              </label>
+              <input type="range" min="1000" max="2000" value="1000" id="syncThrottle" oninput="updateSyncThrottle(this.value)" style="display:none">
+
+              <div class="throttle-slider">
+                <div class="throttle-slider-label">Left</div>
+                <input type="range" min="1000" max="2000" value="1000" id="leftThrottle" oninput="updateLeftThrottle(this.value)">
+              </div>
+              <div class="throttle-slider">
+                <div class="throttle-slider-label">Right</div>
+                <input type="range" min="1000" max="2000" value="1000" id="rightThrottle" oninput="updateRightThrottle(this.value)">
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script>
+    var map = L.map('map').setView([14.5915, 121.0965], 18);
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 21 }).addTo(map);
+    
+    var usvIcon = L.circleMarker([0, 0], {radius: 7, color: '#ff1744', fillOpacity: 1, weight: 3}).addTo(map);
+    var route = L.polyline([], {color: '#00e676', weight: 3}).addTo(map);
+    var targetLine = L.polyline([], {color: '#d29922', weight: 2, dashArray: '5, 10'}).addTo(map);
+    var waypointMarkers = [];
+    
+    // Auto-zoom variables
+    var autoZoomEnabled = false;
+    var lastZoomPosition = null;
+    var initialZoomDone = false;
+    var throttleDragging = false;
+    
+    // Function to center and zoom to USV position
+    function centerAndZoom(zoomLevel) {
+      var lat = parseFloat(document.getElementById('lat').innerText);
+      var lng = parseFloat(document.getElementById('lon').innerText);
+      if (lat && lng && lat != 0 && lng != 0) {
+        var zoom = zoomLevel || 19;
+        map.setView([lat, lng], zoom);
+        return true;
+      }
+      return false;
+    }
+    
+    // Function to zoom to fit all waypoints and current position
+    function zoomToFit() {
+      var bounds = [];
+      var hasPoints = false;
+      
+      // Add current USV position if valid
+      var lat = parseFloat(document.getElementById('lat').innerText);
+      var lng = parseFloat(document.getElementById('lon').innerText);
+      if (lat && lng && lat != 0 && lng != 0) {
+        bounds.push([lat, lng]);
+        hasPoints = true;
+      }
+      
+      // Add all waypoints
+      waypointMarkers.forEach(function(marker) {
+        var latlng = marker.getLatLng();
+        bounds.push([latlng.lat, latlng.lng]);
+        hasPoints = true;
+      });
+      
+      if (hasPoints) {
+        map.fitBounds(bounds, {padding: [50, 50]});
+      }
+    }
+    
+    // Toggle auto-zoom
+    function toggleAutoZoom() {
+      autoZoomEnabled = !autoZoomEnabled;
+      var btn = document.getElementById('autoZoomBtn');
+      if (autoZoomEnabled) {
+        btn.innerHTML = 'Auto-Zoom: ON';
+        btn.style.background = 'rgba(16, 185, 129, 0.14)';
+        btn.style.borderColor = 'rgba(16, 185, 129, 0.30)';
+        btn.style.color = '#065f46';
+        // Do an initial zoom when enabling
+        centerAndZoom(19);
+      } else {
+        btn.innerHTML = 'Auto-Zoom: OFF';
+        btn.style.background = 'rgba(37, 99, 235, 0.10)';
+        btn.style.borderColor = 'rgba(37, 99, 235, 0.20)';
+        btn.style.color = '#1d4ed8';
+      }
+    }
+    
+    // Track if GPS has been detected
+    var gpsDetected = false;
+    
+    function startCalibration() {
+      if(confirm('Start compass calibration? You will need to rotate the robot in all directions for 30 seconds.')) {
+        fetch('/calibrate').then(() => {
+          alert('Calibration started! Please rotate the robot in a figure-8 pattern for 30 seconds. Check Serial Monitor for results.');
+        });
+      }
+    }
+
+    function stopReset() {
+      fetch('/clear', { cache: 'no-store' })
+        .then(() => {
+          route.setLatLngs([]);
+          targetLine.setLatLngs([]);
+          waypointMarkers.forEach(marker => map.removeLayer(marker));
+          waypointMarkers = [];
+          document.getElementById('prog').innerHTML = '0 waypoints';
+          document.getElementById('stat').innerHTML = 'IDLE';
+          updatePath();
+          updateWaypointMarkers();
+        })
+        .catch(() => {});
+    }
+
+    function updateWaypointMarkers() {
+      waypointMarkers.forEach(marker => map.removeLayer(marker));
+      waypointMarkers = [];
+      fetch('/path').then(r => r.json()).then(d => {
+        d.forEach((wp, idx) => {
+          var marker = L.circleMarker([wp.lat, wp.lng], {radius: 5, color: '#00e676', fillOpacity: 0.8});
+          marker.bindTooltip(`WP ${idx + 1}`);
+          marker.addTo(map);
+          waypointMarkers.push(marker);
+        });
+      });
+    }
+
+    map.on('click', function(e) {
+      fetch(`/addWP?lat=${e.latlng.lat}&lng=${e.latlng.lng}`).then(() => {
+        updateWaypointMarkers();
+        updatePath();
+      });
+    });
+
+    function updatePath() {
+      fetch('/path').then(r => r.json()).then(d => { 
+        route.setLatLngs(d.map(p => [p.lat, p.lng])); 
+        document.getElementById('prog').innerHTML = d.length + " waypoints";
+      });
+    }
+
+    function createBearingVisual(relBearing) {
+      var val = (typeof relBearing === 'number' && isFinite(relBearing)) ? relBearing : 0;
+      var clamped = Math.min(Math.max(val, -180), 180);
+      var posPct = ((clamped + 180) / 360) * 100;
+      var dir = clamped > 4 ? 'RIGHT' : (clamped < -4 ? 'LEFT' : 'STRAIGHT');
+      return (
+        '<div class="bearing-track">' +
+          '<div class="bearing-center"></div>' +
+          '<div class="bearing-cursor" style="left:' + posPct.toFixed(2) + '%"></div>' +
+        '</div>' +
+        '<div class="bearing-caption">' +
+          '<div><span class="muted">Rel</span> ' + clamped.toFixed(0) + '°</div>' +
+          '<div class="muted">' + dir + '</div>' +
+        '</div>'
+      );
+    }
+
+    function isSyncEnabled() {
+      var el = document.getElementById("syncEnabled");
+      return !!(el && el.checked);
+    }
+
+    function onSyncToggle(checked) {
+      if (checked) {
+        var left = document.getElementById("leftThrottle");
+        if (left) updateSyncThrottle(left.value);
+      }
+    }
+
+    function updateSyncThrottle(val) {
+      var v = val;
+      var sync = document.getElementById("syncThrottle");
+      if (sync) sync.value = v;
+      var left = document.getElementById("leftThrottle");
+      var right = document.getElementById("rightThrottle");
+      if (left) left.value = v;
+      if (right) right.value = v;
+      fetch("/set-sync?value=" + v);
+    }
+
+    function updateLeftThrottle(val) {
+      if (isSyncEnabled()) {
+        updateSyncThrottle(val);
+        return;
+      }
+      fetch("/set-left?value=" + val);
+    }
+
+    function updateRightThrottle(val) {
+      if (isSyncEnabled()) {
+        updateSyncThrottle(val);
+        return;
+      }
+      fetch("/set-right?value=" + val);
+    }
+
+    function markThrottleDragging(val) {
+      throttleDragging = val;
+    }
+
+    ["syncThrottle", "leftThrottle", "rightThrottle"].forEach(function(id) {
+      var el = document.getElementById(id);
+      el.addEventListener('pointerdown', function(){ markThrottleDragging(true); });
+      el.addEventListener('pointerup', function(){ markThrottleDragging(false); });
+      el.addEventListener('pointercancel', function(){ markThrottleDragging(false); });
+      el.addEventListener('touchstart', function(){ markThrottleDragging(true); }, {passive: true});
+      el.addEventListener('touchend', function(){ markThrottleDragging(false); }, {passive: true});
+    });
+
+    setInterval(() => {
+      fetch('/data').then(r => r.json()).then(d => {
+        var hasFixForDisplay = (typeof d.gpsValid !== 'undefined') ? (d.gpsValid == 1) : (d.lat != 0 && d.lng != 0);
+        if (hasFixForDisplay) {
+          document.getElementById('lat').innerText = d.lat.toFixed(6);
+          document.getElementById('lon').innerText = d.lng.toFixed(6);
+        } else {
+          document.getElementById('lat').innerText = '---';
+          document.getElementById('lon').innerText = '---';
+        }
+        document.getElementById('head').innerText = d.head.toFixed(1) + "°";
+        document.getElementById('tbrng').innerText = d.tbrng.toFixed(1) + "°";
+        document.getElementById('relBearing').innerText = d.relBearing.toFixed(1) + "°";
+        document.getElementById('dist').innerText = d.dist.toFixed(1) + "m";
+        document.getElementById('wp').innerText = "Node " + (d.wp + 1);
+        document.getElementById('direction').innerHTML = d.direction;
+        document.getElementById('intensity').innerHTML = d.intensity + "%";
+        document.getElementById('intensityFill').style.width = d.intensity + "%";
+        document.getElementById('xte').innerHTML = d.xte.toFixed(1) + "m";
+        
+        // Calculate error for UI
+        let error = d.tbrng - d.head;
+        if(error > 180) error -= 360; if(error < -180) error += 360;
+        document.getElementById('err').innerHTML = error.toFixed(1) + "°";
+        document.getElementById('time').innerHTML = new Date().toLocaleTimeString();
+        
+        // Update GPS status indicator
+        var gpsStatusDiv = document.getElementById('gpsStatus');
+        var hasGpsData = (typeof d.gpsByteAge !== 'undefined') && (d.gpsByteAge < 2000);
+        var hasFix = hasFixForDisplay;
+        if (hasFix) {
+          var satsText = (typeof d.gpsSats !== 'undefined') ? (" (sat: " + d.gpsSats + ")") : "";
+          gpsStatusDiv.innerHTML = 'GPS: Fixed ✓' + satsText;
+          gpsStatusDiv.className = 'gps-status gps-fixed';
+          
+          // Auto-zoom functionality
+          if (autoZoomEnabled) {
+            // Check if this is a new position (different from last zoom)
+            var currentPos = d.lat + ',' + d.lng;
+            if (lastZoomPosition !== currentPos) {
+              centerAndZoom(19);
+              lastZoomPosition = currentPos;
+            }
+          } else if (!initialZoomDone && d.lat != 0 && d.lng != 0) {
+            // Do initial zoom when GPS is first detected
+            centerAndZoom(18);
+            initialZoomDone = true;
+          }
+        } else {
+          if (hasGpsData) {
+            var satsText = (typeof d.gpsSats !== 'undefined') ? (" (sat: " + d.gpsSats + ")") : "";
+            gpsStatusDiv.innerHTML = 'GPS: No Fix ⚠️' + satsText;
+          } else {
+            gpsStatusDiv.innerHTML = 'GPS: No Data ⚠️';
+          }
+          gpsStatusDiv.className = 'gps-status gps-no-fix';
+        }
+        
+        // Update status
+        if (d.dist < 2.5 && d.wp >= 0) {
+          document.getElementById('stat').innerHTML = "WAYPOINT REACHED";
+          document.getElementById('stat').style.color = "#d29922";
+        } else if (d.dist > 0) {
+          document.getElementById('stat').innerHTML = "NAVIGATING";
+          document.getElementById('stat').style.color = "#238636";
+        } else {
+          document.getElementById('stat').innerHTML = "IDLE";
+          document.getElementById('stat').style.color = "white";
+        }
+        
+        // Update bearing visual
+        document.getElementById('bearingVisual').innerHTML = createBearingVisual(d.relBearing);
+
+        if (typeof d.thrL !== 'undefined') {
+          document.getElementById('thrLeftVal').innerText = d.thrL + " µs";
+          document.getElementById('thrRightVal').innerText = d.thrR + " µs";
+          document.getElementById('manualOverrideVal').innerText = d.manual ? "ON" : "OFF";
+          if (!throttleDragging) {
+            var avg = Math.round((d.thrL + d.thrR) / 2);
+            document.getElementById("syncThrottle").value = avg;
+            document.getElementById("leftThrottle").value = d.thrL;
+            document.getElementById("rightThrottle").value = d.thrR;
+          }
+        }
+        
+        // Update map
+        if (hasFix) {
+          usvIcon.setLatLng([d.lat, d.lng]);
+          if (d.tbrng > 0 && d.wp >= 0) {
+            fetch('/path').then(r => r.json()).then(pathData => {
+              if (pathData[d.wp]) {
+                targetLine.setLatLngs([[d.lat, d.lng], [pathData[d.wp].lat, pathData[d.wp].lng]]);
+              }
+            });
+          }
+        }
+      });
+    }, 500);
+    
+    // Initial load
+    updatePath();
+    updateWaypointMarkers();
+  </script>
+</body></html>
+)rawliteral";
+
+const char esc_html[] PROGMEM = R"rawliteral(
+<!DOCTYPE html>
+<html>
+<head>
+  <title>ESC Control</title>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <style>
+    :root {
+      --bg0: #f2f6ff;
+      --bg1: #e8f7ff;
+      --card: #ffffff;
+      --text: #0f172a;
+      --muted: #64748b;
+      --border: rgba(15, 23, 42, 0.10);
+      --shadow: 0 12px 32px rgba(15, 23, 42, 0.08);
+      --accent: #2563eb;
+      --accent2: #06b6d4;
+      --radius: 16px;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+      --sans: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Arial, "Noto Sans", "Liberation Sans", sans-serif;
+    }
+    * { box-sizing: border-box; }
+    html, body { height: 100%; }
+    body {
+      margin: 0;
+      font-family: var(--sans);
+      color: var(--text);
+      background: radial-gradient(1200px 700px at 20% 10%, var(--bg1), var(--bg0));
+      padding: 18px;
+    }
+    .wrap { max-width: 860px; margin: 0 auto; display: grid; gap: 14px; }
+    .top {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 12px;
+      padding: 14px 16px;
+      border-radius: var(--radius);
+      border: 1px solid var(--border);
+      background: rgba(255, 255, 255, 0.75);
+      backdrop-filter: blur(10px);
+    }
+    .kicker { font-size: 12px; color: var(--muted); letter-spacing: 0.08em; text-transform: uppercase; }
+    .title { font-size: 20px; font-weight: 900; }
+    .link { text-decoration: none; color: #1d4ed8; font-weight: 800; }
+    .grid { display: grid; grid-template-columns: 1.1fr 1fr; gap: 14px; }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow);
+      padding: 16px;
+      display: grid;
+      gap: 10px;
+    }
+    .card-title { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.08em; font-weight: 800; }
+    .speed { font-family: var(--mono); font-size: 54px; font-weight: 900; color: var(--accent2); line-height: 1; }
+    .unit { font-size: 12px; color: var(--muted); }
+    .row { display: grid; gap: 8px; }
+    .label { font-size: 12px; color: var(--muted); font-weight: 800; }
+    .val { font-family: var(--mono); font-weight: 900; color: var(--accent); }
+    input[type=range] { width: 100%; accent-color: var(--accent); }
+    @media (max-width: 820px) { .grid { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="top">
+      <div>
+        <div class="kicker">USV</div>
+        <div class="title">ESC Control</div>
+      </div>
+      <a class="link" href="/">Back to Dashboard</a>
+    </div>
+
+    <div class="grid">
+      <div class="card">
+        <div class="card-title">Speed</div>
+        <div class="speed"><span id="speed-display">0</span></div>
+        <div class="unit">Power % (derived from average throttle)</div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">Sync</div>
+        <div class="row">
+          <div class="label">Throttle</div>
+          <input type="range" min="1000" max="2000" value="1000" id="sync-slider" oninput="updateSync(this.value)">
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">Left</div>
+        <div class="row">
+          <div class="label">Throttle</div>
+          <input type="range" min="1000" max="2000" value="1000" id="left-slider" oninput="updateLeft(this.value)">
+          <div class="label">Value</div>
+          <div id="val-left" class="val">1000</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">Right</div>
+        <div class="row">
+          <div class="label">Throttle</div>
+          <input type="range" min="1000" max="2000" value="1000" id="right-slider" oninput="updateRight(this.value)">
+          <div class="label">Value</div>
+          <div id="val-right" class="val">1000</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    function calculateSpeed(val) {
+      return Math.round(((val - 1000) / 1000) * 100);
+    }
+
+    function updateSpeedDisplay() {
+      let l = parseInt(document.getElementById("left-slider").value);
+      let r = parseInt(document.getElementById("right-slider").value);
+      let avg = (l + r) / 2;
+      document.getElementById("speed-display").innerHTML = calculateSpeed(avg);
+    }
+
+    function updateSync(val) {
+      document.getElementById("left-slider").value = val;
+      document.getElementById("right-slider").value = val;
+      document.getElementById("val-left").innerHTML = val;
+      document.getElementById("val-right").innerHTML = val;
+      updateSpeedDisplay();
+      fetch("/set-sync?value=" + val);
+    }
+
+    function updateLeft(val) {
+      document.getElementById("val-left").innerHTML = val;
+      updateSpeedDisplay();
+      fetch("/set-left?value=" + val);
+    }
+
+    function updateRight(val) {
+      document.getElementById("val-right").innerHTML = val;
+      updateSpeedDisplay();
+      fetch("/set-right?value=" + val);
+    }
+  </script>
+</body>
+</html>
+)rawliteral";
+#endif
+
+// --- SETUP ---
+void setup() {
+  Serial.begin(115200);
+  delay(250);
+  for (int i = 0; i < 40; i++) Serial.println();
+  loraOk = initLoRa();
+  Serial.print("LoRa: ");
+  Serial.println(loraOk ? "OK" : "FAILED");
+  if (loraOk) LoRa.receive();
+
+#if NODE_ROLE == NODE_ROLE_VEHICLE
+  analogReadResolution(12);
+  analogSetAttenuation(ADC_11db);
+  waterTempSensors.begin();
+  waterTempSensors.setWaitForConversion(false);
+
+  Serial2.begin(9600, SERIAL_8N1, 16, 17);
+  Wire.begin(21, 22);
+  gyroPresent = initGyro();
+
+  magPresent = mag.begin();
+  if (!magPresent) {
+    Serial.println("Compass not detected. Web and manual throttle will still work, but heading/nav will be unavailable.");
+  }
+
+  escLeft.attach(escLeftPin, minThrottleUs, maxThrottleUs);
+  escRight.attach(escRightPin, minThrottleUs, maxThrottleUs);
+  armEscs();
+  stopMotors();
+#else
+  WiFi.mode(WIFI_AP_STA);
+
+  WiFi.begin(ssid, password);
+  Serial.print("Connecting to WiFi");
+  unsigned long wifiStartMs = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - wifiStartMs < 15000) {
+    delay(500);
+    Serial.print(".");
+  }
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println("\nWiFi connected");
+    Serial.print("STA IP address: ");
+    Serial.println(WiFi.localIP());
+  } else {
+    Serial.println("\nWiFi NOT connected (timeout).");
+  }
+
+  const char* apSsid = "USV-ESP32";
+  const char* apPass = "12345678";
+  bool apOk = WiFi.softAP(apSsid, apPass);
+  if (apOk) {
+    Serial.print("AP SSID: ");
+    Serial.print(apSsid);
+    Serial.print(" | AP IP: ");
+    Serial.println(WiFi.softAPIP());
+  } else {
+    Serial.println("AP start failed.");
+  }
+
+  server.on("/", [](){ server.send(200, "text/plain", "Dashboard moved to controller_lora.ino"); });
+  server.on("/esc", [](){ server.send(200, "text/plain", "Dashboard moved to controller_lora.ino"); });
+
+  server.on("/set-left", []() {
+    if (server.hasArg("value")) {
+      cmdThrLUi = (uint16_t)constrain(server.arg("value").toInt(), minThrottleUs, maxThrottleUs);
+      loraSendCommand(CMD_SET_THR, cmdThrLUi, cmdThrRUi, 0, 0);
+    }
+    server.send(200, "text/plain", "OK");
+  });
+
+  server.on("/set-right", []() {
+    if (server.hasArg("value")) {
+      cmdThrRUi = (uint16_t)constrain(server.arg("value").toInt(), minThrottleUs, maxThrottleUs);
+      loraSendCommand(CMD_SET_THR, cmdThrLUi, cmdThrRUi, 0, 0);
+    }
+    server.send(200, "text/plain", "OK");
+  });
+
+  server.on("/set-sync", []() {
+    if (server.hasArg("value")) {
+      uint16_t v = (uint16_t)constrain(server.arg("value").toInt(), minThrottleUs, maxThrottleUs);
+      cmdThrLUi = v;
+      cmdThrRUi = v;
+      loraSendCommand(CMD_SET_THR, cmdThrLUi, cmdThrRUi, 0, 0);
+    }
+    server.send(200, "text/plain", "OK");
+  });
+
+  server.on("/addWP", [](){
+    if (pathLen < 50) {
+      double lat = server.arg("lat").toDouble();
+      double lng = server.arg("lng").toDouble();
+      path[pathLen].lat = lat;
+      path[pathLen].lng = lng;
+      pathLen++;
+      loraSendCommand(CMD_ADD_WP, 0, 0, (int32_t)llround(lat * 10000000.0), (int32_t)llround(lng * 10000000.0));
+      server.send(200, "text/plain", "OK");
+    } else {
+      server.send(500, "text/plain", "Max waypoints reached");
+    }
+  });
+
+  server.on("/path", [](){
+    String j = "[";
+    for(int i=0; i<pathLen; i++) {
+      j += "{\"lat\":"+String(path[i].lat,6)+",\"lng\":"+String(path[i].lng,6)+"}";
+      if(i<pathLen-1) j+=",";
+    }
+    server.send(200, "application/json", j + "]");
+  });
+
+  server.on("/data", [](){
+    unsigned long ageMs = (lastLoraRxMs == 0) ? 999999UL : (unsigned long)(millis() - lastLoraRxMs);
+    String j = "{\"lat\":"+String(curLat,6)+
+               ",\"lng\":"+String(curLon,6)+
+               ",\"head\":"+String(curHead,1)+
+               ",\"tbrng\":"+String(bearingInfo.targetBearing,1)+
+               ",\"relBearing\":"+String(bearingInfo.relativeBearing,1)+
+               ",\"dist\":"+String(distToWP,1)+
+               ",\"wp\":"+String(currentWP)+
+               ",\"direction\":\""+bearingInfo.directionText+"\""+
+               ",\"intensity\":"+String((int)telemIntensity)+
+               ",\"xte\":"+String(bearingInfo.crossTrackError,1)+
+               ",\"thrL\":"+String(throttleLeftUs)+
+               ",\"thrR\":"+String(throttleRightUs)+
+               ",\"manual\":"+String((millis() < manualOverrideUntilMs) ? 1 : 0)+
+               ",\"gpsValid\":"+String((int)telemGpsValid)+
+               ",\"gpsSats\":"+String((int)telemGpsSats)+
+               ",\"gpsByteAge\":"+String(ageMs)+
+               "}";
+    server.send(200, "application/json", j);
+  });
+
+  server.on("/start", [](){
+    loraSendCommand(CMD_START, 0, 0, 0, 0);
+    server.send(200, "text/plain", "OK");
+  });
+
+  server.on("/clear", [](){
+    pathLen = 0;
+    currentWP = 0;
+    loraSendCommand(CMD_CLEAR, 0, 0, 0, 0);
+    server.send(200, "text/plain", "OK");
+  });
+
+  server.on("/calibrate", [](){
+    loraSendCommand(CMD_CALIBRATE, 0, 0, 0, 0);
+    server.send(200, "text/plain", "OK");
+  });
+
+  server.begin();
+  Serial.println("HTTP server started");
+  Serial.println("ESC dashboard: http://" + WiFi.localIP().toString() + "/esc");
+#endif
+}
+
+// --- MAIN LOOP ---
+void loop() {
+#if NODE_ROLE == NODE_ROLE_VEHICLE
+  if (loraOk) loraPollVehicle();
+  handleSerialChat();
+
+  unsigned long nowMs = millis();
+  if (nowMs - lastPhSampleMs >= 20) {
+    lastPhSampleMs = nowMs;
+    phArray[phArrayIndex++] = analogRead(PH_PIN);
+    if (phArrayIndex >= PH_ARRAY_LEN) phArrayIndex = 0;
+    phVoltage = (float)(avergearray(phArray, PH_ARRAY_LEN) * ADC_REF_VOLTAGE / 4095.0);
+    phValue = 3.5f * phVoltage + PH_OFFSET;
+  }
+
+  if (!tempRequested && nowMs - tempRequestMs >= 1000) {
+    waterTempSensors.requestTemperatures();
+    tempRequestMs = nowMs;
+    tempRequested = true;
+  }
+  if (tempRequested && nowMs - tempRequestMs >= 200) {
+    float t = waterTempSensors.getTempCByIndex(0);
+    if (t > -100.0f && t < 150.0f) waterTempC = t;
+    tdsValue = readTds(waterTempC);
+    tempRequested = false;
+  }
+
+  int gpsBytes = 0;
+  while (Serial2.available() > 0) {
+    gps.encode(Serial2.read());
+    gpsBytes++;
+  }
+  if (gpsBytes > 0) {
+    lastGpsByteMs = millis();
+  }
+
+  if (gps.location.isValid()) {
+    curLat = gps.location.lat();
+    curLon = gps.location.lng();
+    lastGpsFixMs = millis();
+  }
+
+  updateGyro();
+
+  if (magPresent) {
+    sensors_event_t event;
+    mag.getEvent(&event);
+
+    float x_cal = (event.magnetic.x - magOffsetX) * scaleX;
+    float y_cal = (event.magnetic.y - magOffsetY) * scaleY;
+
+    float rawHeadingRad = atan2(y_cal, x_cal);
+    rawHeadingRad += declinationAngle;
+
+    float rawHeadingDeg = rawHeadingRad * 180 / M_PI;
+    if (rawHeadingDeg < 0) rawHeadingDeg += 360;
+    if (rawHeadingDeg >= 360) rawHeadingDeg -= 360;
+
+    if (lastHeadingTime == 0) {
+      filteredHeading = rawHeadingDeg;
+    } else {
+      float delta = rawHeadingDeg - filteredHeading;
+      if (delta > 180) delta -= 360;
+      if (delta < -180) delta += 360;
+      filteredHeading = filteredHeading + (filterAlpha * delta);
+      if (filteredHeading < 0) filteredHeading += 360;
+      if (filteredHeading >= 360) filteredHeading -= 360;
+    }
+
+    curHead = filteredHeading;
+    lastHeadingTime = millis();
+  }
+
+  updateBearingIndicator();
+
+  if (gps.location.isValid() && pathLen > 0 && currentWP < pathLen) {
+    distToWP = (float)TinyGPSPlus::distanceBetween(curLat, curLon,
+                path[currentWP].lat, path[currentWP].lng);
+
+    if (motorsEnabled) {
+      if (distToWP < 2.5) {
+        if (currentWP < pathLen - 1) {
+          currentWP++;
+          Serial.println("*** ADVANCING TO NEXT WAYPOINT ***");
+          printNavigationInfo();
+        } else {
+          motorsEnabled = false;
+          stopMotors();
+          Serial.println("*** MISSION COMPLETE ***");
+          printNavigationInfo();
+        }
+      } else if (millis() >= manualOverrideUntilMs) {
+        driveWithBearing(bearingInfo.relativeBearing);
+      }
+    }
+  }
+
+  if (loraOk && millis() - lastTelemTxMs >= 900 && (lastLoraRxMs == 0 || millis() - lastLoraRxMs > 250)) {
+    bool ok = loraSendTelemetry();
+    if (ok) loraTxCount++;
+    lastTelemTxMs = millis();
+  }
+
+  if (millis() - lastLoraTxLogMs >= 2000) {
+    Serial.print("LoRa TX=");
+    Serial.print((unsigned long)loraTxCount);
+    Serial.print(" cmdRX=");
+    Serial.print((unsigned long)loraCmdRxCount);
+    Serial.print(" lastCmd=");
+    Serial.print((int)lastCmdRx);
+    Serial.print(" cmdRXageMs=");
+    Serial.println(lastLoraRxMs == 0 ? -1 : (long)(millis() - lastLoraRxMs));
+    lastLoraTxLogMs = millis();
+  }
+#else
+  server.handleClient();
+  if (loraOk) loraPollDashboard();
+#endif
+}
+
+//updated USV 03/31/26. kulang nalang ay heavymeatl
